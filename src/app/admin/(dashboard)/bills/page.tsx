@@ -37,7 +37,20 @@ interface Bill {
   bank_payment_method_id: number | null;
   upi_payment_method_id: number | null;
   created_at: string;
+  payment_count?: number;
   items?: LineItem[];
+  payments?: BillPayment[];
+}
+
+interface BillPayment {
+  id: number;
+  amount: string;
+  payment_date: string | null;
+  payment_method: string | null;
+  bank_id: number | null;
+  upi_id: number | null;
+  reference: string | null;
+  notes: string | null;
 }
 
 interface LineItem {
@@ -74,9 +87,9 @@ interface FormState {
   bill_date: string;
   due_date: string;
   status: string;
-  payment_status: string;
   paid_amount: string;
-  payment_date: string;
+  advance_date: string;
+  advance_method: string;
   notes: string;
   terms: string;
   tax_enabled: boolean;
@@ -109,12 +122,22 @@ function fmtMoney(v: number): string {
   return `₹${v.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
-function today(): string { return new Date().toISOString().split('T')[0]; }
+// Local calendar date. toISOString() is UTC, which is still yesterday in India
+// until 5:30 in the morning.
+function toDateInput(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function today(): string { return toDateInput(new Date()); }
 
 function plusDays(n: number): string {
   const d = new Date(); d.setDate(d.getDate() + n);
-  return d.toISOString().split('T')[0];
+  return toDateInput(d);
 }
+
+const METHOD_LABELS: Record<string, string> = {
+  cash: 'Cash', bank: 'Bank Transfer', upi: 'UPI', cheque: 'Cheque', other: 'Other',
+};
 
 function computeTotals(items: LineItem[], taxEnabled: boolean, taxPct: string, discount: string) {
   const subtotal = items.reduce((s, i) => s + (parseFloat(i.quantity) || 0) * (parseFloat(i.unit_price) || 0), 0);
@@ -131,9 +154,9 @@ function blankForm(defaultTerms: string, preClientId = ''): FormState {
     bill_date: today(),
     due_date: plusDays(15),
     status: 'draft',
-    payment_status: 'unpaid',
     paid_amount: '',
-    payment_date: '',
+    advance_date: today(),
+    advance_method: 'cash',
     notes: '',
     terms: defaultTerms,
     tax_enabled: false,
@@ -229,7 +252,7 @@ function LineItemsEditor({
 }
 
 // ── Totals Summary ────────────────────────────────────────────────────────────
-function TotalsSummary({ items, form, setForm }: { items: LineItem[]; form: FormState; setForm: (f: FormState) => void }) {
+function TotalsSummary({ mode, items, form, setForm }: { mode: 'add' | 'edit'; items: LineItem[]; form: FormState; setForm: (f: FormState) => void }) {
   const { subtotal, taxAmount, total } = computeTotals(items, form.tax_enabled, form.tax_percent, form.discount_amount);
   const parsedAdvance = parseFloat(form.paid_amount) || 0;
   const advance = Math.min(Math.max(parsedAdvance, 0), Math.max(total, 0));
@@ -269,17 +292,40 @@ function TotalsSummary({ items, form, setForm }: { items: LineItem[]; form: Form
         <span>Total</span>
         <span className="text-primary">{fmtMoney(total)}</span>
       </div>
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-slate-400 text-xs shrink-0">Advance ₹</span>
-        <input
-          type="number"
-          min="0"
-          step="0.01"
-          value={form.paid_amount}
-          onChange={e => setForm({ ...form, paid_amount: e.target.value })}
-          className="w-28 ml-auto rounded border border-white/10 bg-slate-950/70 px-2 py-1 text-xs text-white outline-none focus:border-primary/50 text-right"
-        />
-      </div>
+      {mode === 'edit' ? (
+        <div className="flex justify-between text-slate-400">
+          <span>Paid so far</span><span className="font-semibold text-green-400">{fmtMoney(advance)}</span>
+        </div>
+      ) : (
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-400 text-xs shrink-0">Advance ₹</span>
+            <input
+              type="number"
+              min="0"
+              step="0.01"
+              value={form.paid_amount}
+              onChange={e => setForm({ ...form, paid_amount: e.target.value })}
+              className="w-28 ml-auto rounded border border-white/10 bg-slate-950/70 px-2 py-1 text-xs text-white outline-none focus:border-primary/50 text-right"
+            />
+          </div>
+          {advance > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-slate-400 text-xs shrink-0">Advance received on</span>
+              <div className="flex flex-wrap gap-2 ml-auto">
+                <input type="date" max={today()} value={form.advance_date} aria-label="Advance date"
+                  onChange={e => setForm({ ...form, advance_date: e.target.value })}
+                  className="rounded border border-white/10 bg-slate-950/70 px-2 py-1 text-xs text-white outline-none focus:border-primary/50 [color-scheme:dark]" />
+                <select value={form.advance_method} aria-label="Advance payment method"
+                  onChange={e => setForm({ ...form, advance_method: e.target.value })}
+                  className="rounded border border-white/10 bg-slate-950/70 px-2 py-1 text-xs text-white outline-none focus:border-primary/50">
+                  {Object.entries(METHOD_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </div>
+            </div>
+          )}
+        </>
+      )}
       <div className="flex justify-between text-slate-200 font-semibold">
         <span>Due</span>
         <span>{fmtMoney(due)}</span>
@@ -312,9 +358,9 @@ function BillModal({
         bill_date: bill.bill_date.split('T')[0],
         due_date: bill.due_date ? bill.due_date.split('T')[0] : '',
         status: bill.status,
-        payment_status: bill.payment_status,
         paid_amount: String(bill.paid_amount),
-        payment_date: bill.payment_date ? bill.payment_date.split('T')[0] : '',
+        advance_date: '',
+        advance_method: 'cash',
         notes: bill.notes ?? '',
         terms: bill.terms ?? defaultTerms,
         tax_enabled: Number(bill.tax_percent) > 0,
@@ -419,21 +465,6 @@ function BillModal({
                 {mode === 'edit' && <option value="cancelled">Cancelled</option>}
               </select>
             </div>
-            {mode === 'edit' && <>
-              <div>
-                <label className={lbl}>Payment Status</label>
-                <select value={form.payment_status} onChange={e => setForm({ ...form, payment_status: e.target.value })} className={sel}>
-                  <option value="unpaid">Unpaid</option>
-                  <option value="partial">Partial</option>
-                  <option value="paid">Paid</option>
-                </select>
-              </div>
-              <div>
-                <label className={lbl}>Payment Date</label>
-                <input type="date" value={form.payment_date}
-                  onChange={e => setForm({ ...form, payment_date: e.target.value })} className={inp} />
-              </div>
-            </>}
           </div>
 
           {/* Line Items */}
@@ -443,7 +474,16 @@ function BillModal({
           </div>
 
           {/* Totals */}
-          <TotalsSummary items={items} form={form} setForm={setForm} />
+          <TotalsSummary mode={mode} items={items} form={form} setForm={setForm} />
+
+          {/* Payments received */}
+          {mode === 'edit' && (
+            <div>
+              <p className={`${lbl} mb-3`}>Payments Received</p>
+              <PaymentList payments={bill?.payments ?? []} />
+              <p className="text-[11px] text-slate-500 mt-2">To add or correct a payment, use the Payments button in the bill list.</p>
+            </div>
+          )}
 
           {/* Payment Methods on Invoice */}
           <div>
@@ -498,102 +538,217 @@ function BillModal({
   );
 }
 
-// ── Record Payment Modal ──────────────────────────────────────────────────────
-function PaymentModal({ bill, banks, upis, onClose, onSaved }: { bill: Bill; banks: PaymentMethod[]; upis: PaymentMethod[]; onClose: () => void; onSaved: () => void }) {
-  const remaining = Math.max(0, Number(bill.total_amount) - Number(bill.paid_amount));
-  const [form, setForm] = useState<PayFormState>({ amount: remaining.toFixed(2), method: 'cash', bank_id: '', upi_id: '', payment_date: today(), reference: '', notes: '' });
+// ── Payment history list ──────────────────────────────────────────────────────
+function PaymentList({ payments, activeId, busyId, onEdit, onDelete }: {
+  payments: BillPayment[];
+  activeId?: number | null;
+  busyId?: number | null;
+  onEdit?: (p: BillPayment) => void;
+  onDelete?: (p: BillPayment) => void;
+}) {
+  if (!payments.length) {
+    return <p className="rounded-lg border border-dashed border-white/10 px-4 py-4 text-center text-xs text-slate-500">No payments recorded yet.</p>;
+  }
+  return (
+    <ul className="divide-y divide-white/5 rounded-lg border border-white/5 bg-slate-900/50">
+      {payments.map((p, i) => (
+        <li key={p.id} className={`flex items-center gap-3 px-4 py-3 ${activeId === p.id ? 'bg-primary/5' : ''}`}>
+          <span className="w-5 shrink-0 text-xs font-bold text-slate-600">{i + 1}</span>
+          <div className="min-w-0 flex-1">
+            <div className={`text-sm font-semibold ${p.payment_date ? 'text-white' : 'text-amber-400'}`}>
+              {p.payment_date ? fmtDate(p.payment_date) : 'Date not recorded'}
+            </div>
+            <div className="break-words text-[11px] text-slate-500">
+              {[p.payment_method ? METHOD_LABELS[p.payment_method] ?? p.payment_method : null, p.reference, p.notes].filter(Boolean).join(' · ') || '—'}
+            </div>
+          </div>
+          <span className="whitespace-nowrap text-sm font-bold text-green-400">{fmtMoney(Number(p.amount))}</span>
+          {onEdit && (
+            <button type="button" onClick={() => onEdit(p)} title="Edit payment" aria-label="Edit payment"
+              className="w-7 h-7 shrink-0 rounded flex items-center justify-center text-slate-400 hover:text-amber-400 hover:bg-amber-400/10 transition">
+              <span className="material-symbols-outlined text-base">edit</span>
+            </button>
+          )}
+          {onDelete && (
+            <button type="button" onClick={() => onDelete(p)} disabled={busyId === p.id} title="Delete payment" aria-label="Delete payment"
+              className="w-7 h-7 shrink-0 rounded flex items-center justify-center text-slate-400 hover:text-red-400 hover:bg-red-400/10 transition disabled:opacity-40">
+              <span className="material-symbols-outlined text-base">delete</span>
+            </button>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// ── Payments Modal ────────────────────────────────────────────────────────────
+function PaymentModal({ bill, banks, upis, onClose }: { bill: Bill; banks: PaymentMethod[]; upis: PaymentMethod[]; onClose: () => void }) {
+  const total = Number(bill.total_amount);
+  const blank = (amount: number): PayFormState => ({ amount: amount > 0 ? amount.toFixed(2) : '', method: 'cash', bank_id: '', upi_id: '', payment_date: today(), reference: '', notes: '' });
+
+  const [payments, setPayments] = useState<BillPayment[] | null>(null);
+  const [editing, setEditing] = useState<BillPayment | null>(null);
+  const [form, setForm] = useState<PayFormState>(() => blank(Math.max(0, total - Number(bill.paid_amount))));
   const [saving, setSaving] = useState(false);
+  const [busyId, setBusyId] = useState<number | null>(null);
   const [err, setErr] = useState('');
+  const [saved, setSaved] = useState('');
+
+  const load = useCallback(async () => {
+    const res = await fetch(`/api/admin/bills/${bill.id}/payment`);
+    if (!res.ok) throw new Error();
+    const list = ((await res.json()) as { payments: BillPayment[] }).payments;
+    setPayments(list);
+    return list;
+  }, [bill.id]);
+
+  useEffect(() => { load().catch(() => setErr('Could not load the payments. Close this and try again.')); }, [load]);
+
+  const paid = Math.round((payments ?? []).reduce((sum, p) => sum + Number(p.amount), 0) * 100) / 100;
+  const remaining = Math.max(0, Math.round((total - paid) * 100) / 100);
+  // The most this entry can be: an edited payment frees up its own amount.
+  const limit = Math.round((remaining + (editing ? Number(editing.amount) : 0)) * 100) / 100;
+
+  function resetForm(list: BillPayment[]) {
+    const left = total - list.reduce((sum, p) => sum + Number(p.amount), 0);
+    setEditing(null);
+    setForm(blank(Math.max(0, left)));
+  }
+
+  function startEdit(p: BillPayment) {
+    setErr(''); setSaved('');
+    setEditing(p);
+    setForm({
+      amount: Number(p.amount).toFixed(2),
+      method: p.payment_method ?? 'cash',
+      bank_id: p.bank_id ? String(p.bank_id) : '',
+      upi_id: p.upi_id ? String(p.upi_id) : '',
+      payment_date: p.payment_date ?? '',
+      reference: p.reference ?? '',
+      notes: p.notes ?? '',
+    });
+  }
 
   async function save() {
-    setSaving(true); setErr('');
+    setSaving(true); setErr(''); setSaved('');
     try {
-      const res = await fetch(`/api/admin/bills/${bill.id}/payment`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ amount: parseFloat(form.amount) || 0, method: form.method, bank_id: form.bank_id ? parseInt(form.bank_id) : null, upi_id: form.upi_id ? parseInt(form.upi_id) : null, payment_date: form.payment_date, reference: form.reference, notes: form.notes }),
+      const res = await fetch(`/api/admin/bills/${bill.id}/payment${editing ? `/${editing.id}` : ''}`, {
+        method: editing ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...form, amount: parseFloat(form.amount) || 0 }),
       });
       const data = await res.json();
       if (!res.ok) { setErr(data.error || 'Failed.'); return; }
-      onSaved();
+      setSaved(editing ? 'Payment updated.' : 'Payment recorded.');
+      resetForm(await load());
     } catch { setErr('Network error.'); }
     finally { setSaving(false); }
   }
 
+  async function remove(p: BillPayment) {
+    if (!window.confirm(`Delete the payment of ${fmtMoney(Number(p.amount))}${p.payment_date ? ` from ${fmtDate(p.payment_date)}` : ''}? The balance due will go up.`)) return;
+    setBusyId(p.id); setErr(''); setSaved('');
+    try {
+      const res = await fetch(`/api/admin/bills/${bill.id}/payment/${p.id}`, { method: 'DELETE' });
+      if (!res.ok) { setErr((await res.json()).error || 'Delete failed.'); return; }
+      setSaved('Payment deleted.');
+      resetForm(await load());
+    } catch { setErr('Network error.'); }
+    finally { setBusyId(null); }
+  }
+
+  const showForm = payments !== null && (editing !== null || remaining > 0);
+
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-[70] flex items-center justify-center p-4">
-      <div className="bg-[#0f172a] border border-white/10 rounded-2xl shadow-2xl w-full max-w-md">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
+      <div className="bg-[#0f172a] border border-white/10 rounded-2xl shadow-2xl w-full max-w-lg max-h-[92vh] flex flex-col">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 shrink-0">
           <div className="flex items-center gap-3">
             <span className="material-symbols-outlined text-green-400">payments</span>
-            <h3 className="font-headline font-bold text-lg text-white">Record Payment</h3>
+            <h3 className="font-headline font-bold text-lg text-white">Payments — {bill.bill_number}</h3>
           </div>
-          <button onClick={onClose} className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition">
+          <button onClick={onClose} aria-label="Close" className="w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-white/5 transition">
             <span className="material-symbols-outlined text-sm">close</span>
           </button>
         </div>
-        <div className="p-6 space-y-5">
+        <div className="p-6 space-y-5 overflow-y-auto">
           <div className="bg-slate-900/60 rounded-lg border border-white/5 p-4 grid grid-cols-3 gap-3 text-center text-xs">
-            <div><div className="text-slate-500 mb-1">Bill Total</div><div className="font-bold text-white">{fmtMoney(Number(bill.total_amount))}</div></div>
-            <div><div className="text-slate-500 mb-1">Already Paid</div><div className="font-bold text-green-400">{fmtMoney(Number(bill.paid_amount))}</div></div>
-            <div><div className="text-slate-500 mb-1">Remaining</div><div className="font-bold text-red-400">{fmtMoney(remaining)}</div></div>
+            <div><div className="text-slate-500 mb-1">Bill Total</div><div className="font-bold text-white">{fmtMoney(total)}</div></div>
+            <div><div className="text-slate-500 mb-1">Paid</div><div className="font-bold text-green-400">{fmtMoney(payments ? paid : Number(bill.paid_amount))}</div></div>
+            <div><div className="text-slate-500 mb-1">Due</div><div className="font-bold text-red-400">{fmtMoney(payments ? remaining : Math.max(0, total - Number(bill.paid_amount)))}</div></div>
           </div>
+
+          <div>
+            <p className={lbl}>Payment History</p>
+            {payments === null
+              ? <p className="text-xs text-slate-500 px-1 py-3">Loading payments…</p>
+              : <PaymentList payments={payments} activeId={editing?.id} busyId={busyId} onEdit={startEdit} onDelete={remove} />}
+          </div>
+
           {err && <p className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-lg px-4 py-2">{err}</p>}
-          <div>
-            <label className={lbl}>Amount Received *</label>
-            <input type="number" min="0.01" step="0.01" max={remaining} value={form.amount}
-              onChange={e => setForm({ ...form, amount: e.target.value })}
-              className={`${inp} text-lg font-bold text-green-400`} />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className={lbl}>Payment Method *</label>
-              <select value={form.method} onChange={e => setForm({ ...form, method: e.target.value, bank_id: '', upi_id: '' })} className={sel}>
-                <option value="cash">Cash</option>
-                <option value="bank">Bank Transfer</option>
-                <option value="upi">UPI</option>
-                <option value="cheque">Cheque</option>
-                <option value="other">Other</option>
-              </select>
-            </div>
-            <div>
-              <label className={lbl}>Payment Date *</label>
-              <input type="date" value={form.payment_date} onChange={e => setForm({ ...form, payment_date: e.target.value })} className={inp} />
-            </div>
-          </div>
-          {form.method === 'bank' && banks.length > 0 && (
-            <div>
-              <label className={lbl}>Bank Account</label>
-              <select value={form.bank_id} onChange={e => setForm({ ...form, bank_id: e.target.value })} className={sel}>
-                <option value="">— Select account —</option>
-                {banks.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
-              </select>
+          {saved && !err && <p className="text-green-400 text-sm bg-green-500/10 border border-green-500/20 rounded-lg px-4 py-2">{saved}</p>}
+
+          {showForm && (
+            <div className="space-y-4 border-t border-white/10 pt-5">
+              <p className="text-sm font-bold text-white">{editing ? 'Edit payment' : 'Add a payment'}</p>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className={lbl}>Amount Received *</label>
+                  <input type="number" min="0.01" step="0.01" max={limit} value={form.amount}
+                    onChange={e => setForm({ ...form, amount: e.target.value })}
+                    className={`${inp} font-bold text-green-400`} />
+                </div>
+                <div>
+                  <label className={lbl}>Payment Date *</label>
+                  <input type="date" max={today()} value={form.payment_date} onChange={e => setForm({ ...form, payment_date: e.target.value })} className={`${inp} [color-scheme:dark]`} />
+                </div>
+              </div>
+              <div>
+                <label className={lbl}>Payment Method *</label>
+                <select value={form.method} onChange={e => setForm({ ...form, method: e.target.value, bank_id: '', upi_id: '' })} className={sel}>
+                  {Object.entries(METHOD_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </div>
+              {form.method === 'bank' && banks.length > 0 && (
+                <div>
+                  <label className={lbl}>Bank Account</label>
+                  <select value={form.bank_id} onChange={e => setForm({ ...form, bank_id: e.target.value })} className={sel}>
+                    <option value="">— Select account —</option>
+                    {banks.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+                  </select>
+                </div>
+              )}
+              {form.method === 'upi' && upis.length > 0 && (
+                <div>
+                  <label className={lbl}>UPI Account</label>
+                  <select value={form.upi_id} onChange={e => setForm({ ...form, upi_id: e.target.value })} className={sel}>
+                    <option value="">— Select UPI —</option>
+                    {upis.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className={lbl}>Transaction Reference</label>
+                <input type="text" value={form.reference} maxLength={100} onChange={e => setForm({ ...form, reference: e.target.value })}
+                  placeholder="UTR / cheque no. / transaction ID" className={inp} />
+              </div>
+              <div>
+                <label className={lbl}>Notes</label>
+                <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} className={`${inp} resize-none`} />
+              </div>
             </div>
           )}
-          {form.method === 'upi' && upis.length > 0 && (
-            <div>
-              <label className={lbl}>UPI Account</label>
-              <select value={form.upi_id} onChange={e => setForm({ ...form, upi_id: e.target.value })} className={sel}>
-                <option value="">— Select UPI —</option>
-                {upis.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
-              </select>
-            </div>
-          )}
-          <div>
-            <label className={lbl}>Transaction Reference</label>
-            <input type="text" value={form.reference} onChange={e => setForm({ ...form, reference: e.target.value })}
-              placeholder="UTR / cheque no. / transaction ID" className={inp} />
-          </div>
-          <div>
-            <label className={lbl}>Notes</label>
-            <textarea value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} rows={2} className={`${inp} resize-none`} />
-          </div>
         </div>
-        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-white/10">
-          <button onClick={onClose} className="px-5 py-2.5 rounded-lg text-sm font-bold text-slate-400 hover:text-white hover:bg-white/5 transition border border-white/10">Cancel</button>
-          <button onClick={save} disabled={saving}
-            className="px-8 py-2.5 rounded-lg text-sm font-bold text-white bg-green-600 hover:bg-green-500 transition disabled:opacity-60 shadow-lg shadow-green-600/20">
-            {saving ? 'Recording…' : 'Record Payment'}
+        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-white/10 shrink-0">
+          <button onClick={editing && payments ? () => { setErr(''); resetForm(payments); } : onClose}
+            className="px-5 py-2.5 rounded-lg text-sm font-bold text-slate-400 hover:text-white hover:bg-white/5 transition border border-white/10">
+            {editing ? 'Cancel edit' : 'Close'}
           </button>
+          {showForm && (
+            <button onClick={save} disabled={saving}
+              className="px-8 py-2.5 rounded-lg text-sm font-bold text-white bg-green-600 hover:bg-green-500 transition disabled:opacity-60 shadow-lg shadow-green-600/20">
+              {saving ? 'Saving…' : editing ? 'Save Changes' : 'Record Payment'}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -924,11 +1079,21 @@ function BillsInner() {
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <div className="text-[11px] text-slate-400">Total: <span className="font-bold text-white">{fmtMoney(Number(bill.total_amount))}</span></div>
-                      <div className="text-[11px] text-slate-400">Advance: <span className="font-bold text-green-400">{fmtMoney(Number(bill.paid_amount))}</span></div>
+                      <div className="text-[11px] text-slate-400">Paid: <span className="font-bold text-green-400">{fmtMoney(Number(bill.paid_amount))}</span></div>
                       <div className="text-[11px] text-slate-400">Due: <span className="font-bold text-red-400">{fmtMoney(Math.max(0, Number(bill.total_amount) - Number(bill.paid_amount)))}</span></div>
                     </td>
                     <td className="px-4 py-3"><StatusBadge status={bill.status} /></td>
-                    <td className="px-4 py-3"><PayBadge status={bill.payment_status} /></td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <button type="button" onClick={() => setPaymentBill(bill)} title="View payments" className="text-left">
+                        <PayBadge status={bill.payment_status} />
+                        {Number(bill.payment_count) > 0 && (
+                          <span className="block mt-1 text-[11px] text-slate-400 hover:text-white transition">
+                            {bill.payment_count} payment{Number(bill.payment_count) === 1 ? '' : 's'}
+                            {bill.payment_date ? ` · last ${fmtDate(bill.payment_date)}` : ''}
+                          </span>
+                        )}
+                      </button>
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
                         {/* View PDF */}
@@ -962,13 +1127,11 @@ function BillsInner() {
                             ? <div className="w-3.5 h-3.5 border border-amber-400/30 border-t-amber-400 rounded-full animate-spin"></div>
                             : <span className="material-symbols-outlined text-base">edit</span>}
                         </button>
-                        {/* Record Payment */}
-                        {bill.payment_status !== 'paid' && (
-                          <button onClick={() => setPaymentBill(bill)} title="Record Payment"
-                            className="w-7 h-7 rounded flex items-center justify-center text-slate-400 hover:text-green-400 hover:bg-green-400/10 transition">
-                            <span className="material-symbols-outlined text-base">payments</span>
-                          </button>
-                        )}
+                        {/* Payments */}
+                        <button onClick={() => setPaymentBill(bill)} title="Payments"
+                          className="w-7 h-7 rounded flex items-center justify-center text-slate-400 hover:text-green-400 hover:bg-green-400/10 transition">
+                          <span className="material-symbols-outlined text-base">payments</span>
+                        </button>
                         {/* Delete */}
                         <button onClick={() => setDeleteBill(bill)} title="Delete Bill"
                           className="w-7 h-7 rounded flex items-center justify-center text-slate-400 hover:text-red-400 hover:bg-red-400/10 transition">
@@ -1010,8 +1173,7 @@ function BillsInner() {
       )}
       {paymentBill && (
         <PaymentModal bill={paymentBill} banks={banks} upis={upis}
-          onClose={() => setPaymentBill(null)}
-          onSaved={() => { setPaymentBill(null); fetchBills(page); }} />
+          onClose={() => { setPaymentBill(null); fetchBills(page); }} />
       )}
       {emailState && (
         <EmailModal billId={emailState.id} billNumber={emailState.number}

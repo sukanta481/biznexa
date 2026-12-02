@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Script from "next/script";
+import { listBillPayments } from "@/lib/bill-payments";
 import { query } from "@/lib/db";
 import { RowDataPacket } from "mysql2/promise";
 import { COMPANY } from "@/lib/constants";
@@ -35,12 +36,16 @@ function fmtMoney(v: number): string {
 }
 
 
+const METHOD_LABELS: Record<string, string> = {
+  cash: "Cash", bank: "Bank Transfer", upi: "UPI", cheque: "Cheque", other: "Other",
+};
+
 export default async function BillPDFPage({ params }: Props) {
   const { id: rawId } = await params;
   const id = parseInt(rawId, 10);
   if (isNaN(id)) notFound();
 
-  const [bills, items, bankRows, upiRows] = await Promise.all([
+  const [bills, items, bankRows, upiRows, payments] = await Promise.all([
     query<RowDataPacket[]>(
       `SELECT b.*, c.name AS client_name, c.email AS client_email,
               c.phone AS client_phone, c.company AS client_company,
@@ -65,6 +70,7 @@ export default async function BillPDFPage({ params }: Props) {
        WHERE b.id = ? AND b.upi_payment_method_id IS NOT NULL`,
       [id]
     ),
+    listBillPayments(id),
   ]);
 
   if (!bills.length) notFound();
@@ -229,6 +235,7 @@ export default async function BillPDFPage({ params }: Props) {
 
             /* Table */
             .items-wrap { margin-bottom: 12px; border-radius: 5px; }
+            .payments-wrap tr { page-break-inside: avoid; }
             thead th { padding: 6px 9px; font-size: 7.5px; }
             tbody td { padding: 5px 9px; font-size: 9.5px; }
             .totals-wrapper { padding: 8px 12px; }
@@ -333,7 +340,7 @@ export default async function BillPDFPage({ params }: Props) {
                     </span>
                   </div>
                   <div className="detail-row">
-                    <span className="detail-key">Advance</span>
+                    <span className="detail-key">Paid</span>
                     <span className="detail-val" style={{ color: "#22c55e" }}>{fmtMoney(Number(b.paid_amount))}</span>
                   </div>
                   <div className="detail-row">
@@ -391,7 +398,7 @@ export default async function BillPDFPage({ params }: Props) {
                     <span>{fmtMoney(Number(b.total_amount))}</span>
                   </div>
                   <div className="totals-row" style={{ color: "#22c55e", fontSize: 12 }}>
-                    <span className="lbl" style={{ color: "#22c55e" }}>Advance</span>
+                    <span className="lbl" style={{ color: "#22c55e" }}>Paid</span>
                     <span>{fmtMoney(Number(b.paid_amount))}</span>
                   </div>
                   <div className="totals-row balance" style={{ color: balanceDue > 0 ? "#ef4444" : "#22c55e" }}>
@@ -401,6 +408,34 @@ export default async function BillPDFPage({ params }: Props) {
                 </div>
               </div>
             </div>
+
+            {/* ── Payments Received ─────────────────────────────────────── */}
+            {payments.length > 0 && (
+              <div className="items-wrap payments-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ width: "8%" }}>#</th>
+                      <th style={{ width: "24%" }}>Payment Date</th>
+                      <th style={{ width: "22%" }}>Method</th>
+                      <th style={{ width: "26%" }}>Reference</th>
+                      <th className="right" style={{ width: "20%" }}>Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {payments.map((p, i) => (
+                      <tr key={p.id}>
+                        <td>{i + 1}</td>
+                        <td>{fmtDate(p.payment_date)}</td>
+                        <td>{p.payment_method ? METHOD_LABELS[p.payment_method] : "—"}</td>
+                        <td style={{ wordBreak: "break-word" }}>{p.reference || "—"}</td>
+                        <td className="right">{fmtMoney(Number(p.amount))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
 
             {/* ── Payment Information ───────────────────────────────────── */}
             {(bank || upi) && (

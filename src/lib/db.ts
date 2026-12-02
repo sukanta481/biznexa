@@ -1,6 +1,6 @@
 import "server-only";
 
-import mysql, { type Pool, type PoolOptions, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
+import mysql, { type Pool, type PoolConnection, type PoolOptions, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 
 type DatabaseTarget = "local" | "live";
 const MISSING_DB_CONFIG_PREFIX = "Missing database configuration for";
@@ -68,6 +68,22 @@ function getDb() {
 export async function query<T extends RowDataPacket[] | ResultSetHeader>(sql: string, params: unknown[] = []) {
   const [rows] = await getDb().query<T>(sql, params);
   return rows;
+}
+
+/** Runs `work` on one connection: all of its writes are saved, or none are. */
+export async function withTransaction<T>(work: (conn: PoolConnection) => Promise<T>): Promise<T> {
+  const conn = await getDb().getConnection();
+  try {
+    await conn.beginTransaction();
+    const result = await work(conn);
+    await conn.commit();
+    return result;
+  } catch (error) {
+    await conn.rollback();
+    throw error;
+  } finally {
+    conn.release();
+  }
 }
 
 export async function pingDatabase() {

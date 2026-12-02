@@ -2,7 +2,8 @@ import "server-only";
 import { NextRequest, NextResponse } from "next/server";
 import { requireAdmin, unauthorized } from "@/lib/admin-guard";
 import { buildBillWhere, getBillFilters } from "@/lib/bills";
-import { query } from "@/lib/db";
+import { BillPaymentError, insertPayment, parsePaymentInput, syncBillTotals } from "@/lib/bill-payments";
+import { query, withTransaction } from "@/lib/db";
 import { RowDataPacket, ResultSetHeader } from "mysql2/promise";
 
 // ── GET /api/admin/bills ──────────────────────────────────────────────────────
@@ -35,6 +36,7 @@ export async function GET(request: NextRequest) {
               b.status, b.payment_status, b.paid_amount, b.payment_date,
               b.bank_payment_method_id, b.upi_payment_method_id,
               b.notes, b.terms, b.created_at,
+              (SELECT COUNT(*) FROM bill_payments p WHERE p.bill_id = b.id) AS payment_count,
               c.name AS client_name, c.email AS client_email, c.phone AS client_phone,
               c.company AS client_company, c.gst_number AS client_gst
        FROM bills b
@@ -72,7 +74,7 @@ export async function POST(request: NextRequest) {
   const body = await request.json();
   const {
     client_id, bill_date, due_date, status,
-    paid_amount,
+    paid_amount, advance_date, advance_method,
     items, tax_enabled, tax_percent, discount_amount,
     notes, terms, bank_payment_method_id, upi_payment_method_id,
   } = body;
@@ -110,39 +112,55 @@ export async function POST(request: NextRequest) {
   const total    = subtotal + taxAmt - discAmt;
   const parsedAdvance = Number(paid_amount) || 0;
   const advanceAmount = Math.min(Math.max(parsedAdvance, 0), Math.max(total, 0));
-  const paymentStatus = advanceAmount >= total && total > 0 ? "paid" : advanceAmount > 0 ? "partial" : "unpaid";
-  const billStatus = paymentStatus === "paid" ? "paid" : (status || "draft");
 
-  const result = await query<ResultSetHeader>(
-    `INSERT INTO bills (bill_number, client_id, bill_date, due_date, subtotal, tax_percent, tax_amount,
-       discount_amount, total_amount, notes, terms, status, payment_status, paid_amount,
-       bank_payment_method_id, upi_payment_method_id, created_by)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-    [
-      bill_number, client_id, bill_date, due_date || null,
-      subtotal.toFixed(2), taxPct, taxAmt.toFixed(2), discAmt.toFixed(2), total.toFixed(2),
-      notes || null, terms || null, billStatus,
-      paymentStatus, advanceAmount.toFixed(2),
-      bank_payment_method_id || null, upi_payment_method_id || null,
-    ]
-  );
-
-  const billId = result.insertId;
-
-  if (lineItems.length) {
-    const itemValues = lineItems.map((item, idx) => [
-      billId,
-      item.description,
-      Number(item.quantity) || 1,
-      Number(item.unit_price) || 0,
-      ((Number(item.quantity) || 1) * (Number(item.unit_price) || 0)).toFixed(2),
-      idx,
-    ]);
-    await query(
-      `INSERT INTO bill_items (bill_id, description, quantity, unit_price, total_price, display_order) VALUES ?`,
-      [itemValues]
-    );
+  let advance;
+  try {
+    advance = advanceAmount > 0
+      ? parsePaymentInput({ amount: advanceAmount, payment_date: advance_date, method: advance_method })
+      : null;
+  } catch (error) {
+    if (error instanceof BillPaymentError) return NextResponse.json({ error: `Advance: ${error.message}` }, { status: error.status });
+    throw error;
   }
+
+  const billId = await withTransaction(async (conn) => {
+    const [result] = await conn.query<ResultSetHeader>(
+      `INSERT INTO bills (bill_number, client_id, bill_date, due_date, subtotal, tax_percent, tax_amount,
+         discount_amount, total_amount, notes, terms, status, payment_status, paid_amount,
+         bank_payment_method_id, upi_payment_method_id, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        bill_number, client_id, bill_date, due_date || null,
+        subtotal.toFixed(2), taxPct, taxAmt.toFixed(2), discAmt.toFixed(2), total.toFixed(2),
+        notes || null, terms || null, status || "draft",
+        "unpaid", "0.00",
+        bank_payment_method_id || null, upi_payment_method_id || null,
+      ]
+    );
+
+    const newId = result.insertId;
+
+    if (lineItems.length) {
+      const itemValues = lineItems.map((item, idx) => [
+        newId,
+        item.description,
+        Number(item.quantity) || 1,
+        Number(item.unit_price) || 0,
+        ((Number(item.quantity) || 1) * (Number(item.unit_price) || 0)).toFixed(2),
+        idx,
+      ]);
+      await conn.query(
+        `INSERT INTO bill_items (bill_id, description, quantity, unit_price, total_price, display_order) VALUES ?`,
+        [itemValues]
+      );
+    }
+
+    if (advance) {
+      await insertPayment(conn, newId, advance);
+      await syncBillTotals(conn, newId);
+    }
+    return newId;
+  });
 
   return NextResponse.json({ id: billId, bill_number }, { status: 201 });
 }

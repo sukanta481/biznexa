@@ -72,7 +72,9 @@ export const BILL_EXPORT_COLUMNS: ExcelColumn<BillExportRow>[] = [
   { label: "Balance Due", value: (row) => balanceDue(row) },
   { label: "Status", value: (row) => titleCase(row.status as string) },
   { label: "Payment Status", value: (row) => titleCase(row.payment_status as string) },
-  { label: "Payment Date", value: (row) => excelDate(row.payment_date as string) },
+  { label: "Last Payment Date", value: (row) => excelDate(row.payment_date as string) },
+  // Every part payment with its own date, oldest first.
+  { label: "Payment History", value: (row) => (row.payment_history as string) ?? "" },
   { label: "Payment Method", value: (row) => (row.payment_method_name as string) ?? "" },
   { label: "Notes", value: (row) => (row.notes as string) ?? "" },
   { label: "Created", value: (row) => excelDate(row.created_at as string) },
@@ -88,7 +90,7 @@ function balanceDue(row: BillExportRow) {
 /** Every bill matching the filters, unpaginated. */
 export async function getBillsForExport(filters: BillFilters) {
   const { where, params } = buildBillWhere(filters);
-  return query<BillExportRow[]>(
+  const bills = await query<BillExportRow[]>(
     `SELECT b.id, b.bill_number, b.bill_date, b.due_date,
             b.subtotal, b.tax_percent, b.tax_amount, b.discount_amount, b.total_amount,
             b.status, b.payment_status, b.paid_amount, b.payment_date,
@@ -104,4 +106,19 @@ export async function getBillsForExport(filters: BillFilters) {
       ORDER BY b.created_at DESC`,
     params,
   );
+  if (!bills.length) return bills;
+
+  const payments = await query<RowDataPacket[]>(
+    `SELECT bill_id, amount, payment_date, payment_method FROM bill_payments
+      WHERE bill_id IN (?) ORDER BY payment_date IS NULL DESC, payment_date ASC, id ASC`,
+    [bills.map((bill) => bill.id)],
+  );
+  const history = new Map<number, string[]>();
+  for (const p of payments) {
+    const method = p.payment_method ? ` (${titleCase(p.payment_method as string)})` : "";
+    const line = `${p.payment_date ? excelDate(p.payment_date as string) : "Date not recorded"}: ${Number(p.amount).toFixed(2)}${method}`;
+    history.set(p.bill_id as number, [...(history.get(p.bill_id as number) ?? []), line]);
+  }
+  for (const bill of bills) bill.payment_history = (history.get(bill.id as number) ?? []).join("; ");
+  return bills;
 }
