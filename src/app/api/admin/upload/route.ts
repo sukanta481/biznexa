@@ -61,11 +61,10 @@ export async function POST(request: Request) {
     const filename = `${timestamp}-${sanitized}`;
     const buffer = Buffer.from(await file.arrayBuffer());
 
-    // New uploads prefer durable S3 storage (required in production where
-    // Amplify's SSR filesystem is ephemeral). When S3 is not configured — i.e.
-    // local dev — fall back to writing under public/uploads so the route still
-    // works. Existing committed files at /uploads/... keep resolving in both
-    // cases because Next serves them as static assets.
+    // S3 when it is configured, otherwise this server's own disk. Production is
+    // a single VM whose disk is permanent, and Nginx serves /uploads/ from it:
+    // `next start` only serves files that were in public/ at build time.
+    // A read-only host fails the write below and reports why.
     let url: string;
     if (await isS3Configured()) {
       const key = `uploads/${filename}`;
@@ -77,17 +76,6 @@ export async function POST(request: Request) {
         );
       }
       url = stored.url;
-    } else if (process.env.NODE_ENV === "production") {
-      // The local-disk fallback below cannot work on a serverless/read-only
-      // host, so say exactly what is missing instead of surfacing an EROFS.
-      return Response.json(
-        {
-          ok: false,
-          error:
-            "Media storage is not configured on this server. Set S3_BUCKET and S3_REGION (plus credentials) in the hosting environment — the local public/uploads fallback only works in development.",
-        },
-        { status: 500 },
-      );
     } else {
       try {
         const uploadDir = join(process.cwd(), "public", "uploads");

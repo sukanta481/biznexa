@@ -6,8 +6,7 @@ import { getIntegrationConfig } from "@/lib/integrations";
 
 /**
  * True when S3 is configured in this environment. Routes use this to decide
- * between durable S3 storage (production, Amplify) and the local-disk
- * `public/uploads` fallback (local dev). Existing committed files under
+ * between S3 storage and the local-disk `public/uploads` folder. Existing committed files under
  * `public/uploads` keep working in both cases because they are referenced by
  * their committed `/uploads/...` URLs — only NEW uploads change destination.
  */
